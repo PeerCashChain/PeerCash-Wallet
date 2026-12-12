@@ -7,16 +7,17 @@ import { getNetwork, type NetworkInfo } from "./config";
 import Setup from "./screens/Setup";
 import Wallet from "./screens/Wallet";
 import MinerTab from "./screens/MinerTab";
+import TradeTab from "./screens/Trade";
 import "./App.css";
 
 type Screen = "loading" | "setup" | "wallet";
-type Tab = "wallet" | "miner";
+type Tab = "wallet" | "miner" | "trade";
 type UpdateStatus = "idle" | "available" | "downloading" | "ready" | "error";
 
 function TabBar({ tab, onSwitch }: { tab: Tab; onSwitch: (t: Tab) => void }) {
   return (
     <div className="border-t border-zinc-800 bg-zinc-950 flex shrink-0">
-      {(["wallet", "miner"] as Tab[]).map((t) => (
+      {(["wallet", "miner", "trade"] as Tab[]).map((t) => (
         <button
           key={t}
           onClick={() => onSwitch(t)}
@@ -26,7 +27,7 @@ function TabBar({ tab, onSwitch }: { tab: Tab; onSwitch: (t: Tab) => void }) {
               : "text-zinc-500 hover:text-zinc-300"
           }`}
         >
-          {t === "wallet" ? "Wallet" : "⛏ Miner"}
+          {t === "wallet" ? "Wallet" : t === "miner" ? "⛏ Miner" : "⇄ Trade"}
         </button>
       ))}
     </div>
@@ -204,6 +205,7 @@ export default function App() {
             <MinerTab key={net.key} address={address} net={net} />
           </div>
         )}
+        {net && tab === "trade" && <TradeTab address={address} />}
       </div>
       <TabBar tab={tab} onSwitch={setTab} />
       {version && (

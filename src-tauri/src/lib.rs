@@ -99,6 +99,27 @@ const NETWORKS: &[Network] = &[
 // New installs (and upgrades with no saved choice) start here.
 const DEFAULT_NETWORK_KEY: &str = "mainnet";
 
+// ── Swap chain params (atomic-swap HTLC) ───────────────────────────────────────
+// Signing targets for cross-chain swaps. Only the values needed to SIGN+BROADCAST
+// live here; contract addresses + the operator API are frontend-side (src/config).
+// PeerCash forces a legacy gasPrice (RULE 3: ~7 wei base fee -> auto-estimate is
+// un-mineable). Base has a real fee market -> read eth_gasPrice.
+struct SwapChain {
+    key: &'static str,
+    chain_id: u64,
+    rpc_url: &'static str,
+    forced_gas_price: Option<u128>, // Some(wei) => force legacy; None => eth_gasPrice
+}
+
+const SWAP_CHAINS: &[SwapChain] = &[
+    SwapChain { key: "peercash", chain_id: 620156, rpc_url: "https://rpc.peercash.io",  forced_gas_price: Some(2_000_000_000) },
+    SwapChain { key: "base",     chain_id: 8453,   rpc_url: "https://mainnet.base.org", forced_gas_price: None },
+];
+
+fn swap_chain(key: &str) -> Option<&'static SwapChain> {
+    SWAP_CHAINS.iter().find(|c| c.key == key)
+}
+
 fn network_by_key(key: &str) -> Option<&'static Network> {
     NETWORKS.iter().find(|n| n.key == key)
 }
@@ -431,6 +452,27 @@ struct MinerChild {
 
 struct MinerProcess(Mutex<Option<MinerChild>>);
 
+// ── DEX (Komodo DeFi Framework / kdf) sidecar ──────────────────────────────────
+// Runs the bundled `kdf` daemon as a child (same lifecycle as the miner) so the
+// wallet can post/take real P2P atomic-swap orders. Keys stay LOCAL: kdf's
+// passphrase is the wallet's own private key, so kdf's swap address == the wallet
+// address. The RPC is loopback-only; the frontend calls it via `kdf_rpc` which
+// injects the per-launch password (never exposed to the renderer).
+struct KdfChild {
+    process:      Child,
+    _job:         JobHandle,
+    rpc_password: String,
+}
+struct KdfProcess(Mutex<Option<KdfChild>>);
+
+const KDF_RPC_URL: &str = "http://127.0.0.1:7783";
+// GLEEC network (where the PeerCash coins repo lives): netid 6133 + its seednodes.
+const KDF_NETID: u64 = 6133;
+const KDF_SEEDNODES: &[&str] = &["staking1.gleec.com", "staking2.gleec.com", "kdfseed1.decker.im"];
+
+// All coin params (PEER, KMD, BTC, ...) ship in the bundled resources/coins.json,
+// which start_kdf copies into the kdf data dir and points kdf at via MM_COINS_PATH.
+
 // ── Sync cache ────────────────────────────────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -678,6 +720,82 @@ fn sign_legacy_tx(
         rlp_address(to),
         rlp_u128(value_wei),
         vec![0x80],
+        rlp_u64(v),
+        rlp_uint(r_bytes.as_slice()),
+        rlp_uint(s_bytes.as_slice()),
+    ]);
+
+    Ok(format!("0x{}", hex::encode(signed)))
+}
+
+// RLP byte-string encoding (for tx `data`): 0x80 empty; single byte <0x80 verbatim;
+// 0x80+len for <=55; 0xb7+lenlen for longer.
+fn rlp_bytes(b: &[u8]) -> Vec<u8> {
+    match b {
+        [] => vec![0x80],
+        [x] if *x < 0x80 => vec![*x],
+        _ if b.len() <= 55 => {
+            let mut out = Vec::with_capacity(1 + b.len());
+            out.push(0x80 + b.len() as u8);
+            out.extend_from_slice(b);
+            out
+        }
+        _ => {
+            let len_be = (b.len() as u64).to_be_bytes();
+            let skip = len_be.iter().position(|&x| x != 0).unwrap_or(7);
+            let len_len = 8 - skip;
+            let mut out = Vec::with_capacity(1 + len_len + b.len());
+            out.push(0xb7 + len_len as u8);
+            out.extend_from_slice(&len_be[skip..]);
+            out.extend_from_slice(b);
+            out
+        }
+    }
+}
+
+// Generalized legacy EIP-155 signer: arbitrary gas limit + `to` + value + `data`
+// (contract calls). `sign_legacy_tx` stays the 21k/no-data transfer path.
+#[allow(clippy::too_many_arguments)]
+fn sign_legacy_tx_full(
+    pk: &[u8],
+    chain_id: u64,
+    nonce: u64,
+    gas_price: u128,
+    gas_limit: u64,
+    to: &[u8; 20],
+    value_wei: u128,
+    data: &[u8],
+) -> Result<String, String> {
+    let signing_key = SigningKey::from_bytes(pk.into()).map_err(|e| e.to_string())?;
+
+    let presign = rlp_list(vec![
+        rlp_u64(nonce),
+        rlp_u128(gas_price),
+        rlp_u64(gas_limit),
+        rlp_address(to),
+        rlp_u128(value_wei),
+        rlp_bytes(data),
+        rlp_u64(chain_id),
+        vec![0x80],
+        vec![0x80],
+    ]);
+    let hash = Keccak256::digest(&presign);
+
+    let (sig, recid): (Signature, RecoveryId) = signing_key
+        .sign_prehash(hash.as_slice())
+        .map_err(|e| e.to_string())?;
+
+    let v = recid.to_byte() as u64 + 35 + 2 * chain_id;
+    let r_bytes = sig.r().to_bytes();
+    let s_bytes = sig.s().to_bytes();
+
+    let signed = rlp_list(vec![
+        rlp_u64(nonce),
+        rlp_u128(gas_price),
+        rlp_u64(gas_limit),
+        rlp_address(to),
+        rlp_u128(value_wei),
+        rlp_bytes(data),
         rlp_u64(v),
         rlp_uint(r_bytes.as_slice()),
         rlp_uint(s_bytes.as_slice()),
@@ -1051,7 +1169,280 @@ async fn send_transaction(
     Ok(tx_hash.to_string())
 }
 
+// ── Atomic-swap commands ───────────────────────────────────────────────────────
+
+/// Sign + broadcast an HTLC contract call (lock/claim/refund, or ERC20 approve) on
+/// the chosen swap chain, using the wallet's keystore key. The frontend ABI-encodes
+/// the call (to/data/value) exactly like peercash-cex/web; this is the signing leg.
+/// `value_wei` is a decimal wei string ("0" for non-native calls). Non-custodial:
+/// the key never leaves the backend and only the user's own leg is ever signed here.
+#[tauri::command]
+async fn swap_sign_send(
+    app: tauri::AppHandle,
+    auth_state: tauri::State<'_, AuthState>,
+    chain: String,
+    to: String,
+    data: String,
+    value_wei: String,
+    gas_limit: u64,
+    password: String,
+) -> Result<String, String> {
+    check_auth_lock(&auth_state.0)?;
+
+    let sc = swap_chain(&chain).ok_or_else(|| format!("Unknown swap chain: {chain}"))?;
+
+    // Bound the gas limit (approve/lock/claim are ~45k-120k; cap well above, below a block).
+    if gas_limit == 0 || gas_limit > 2_000_000 {
+        return Err("gas_limit out of range".to_string());
+    }
+
+    let to_hex = to.trim_start_matches("0x");
+    if to_hex.len() != 40 || !to_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid contract address".to_string());
+    }
+    let to_bytes: [u8; 20] = hex::decode(to_hex)
+        .map_err(|_| "Invalid contract address".to_string())?
+        .try_into()
+        .map_err(|_| "Address length error".to_string())?;
+
+    let value: u128 = value_wei
+        .trim()
+        .parse()
+        .map_err(|_| "Invalid value (expected decimal wei)".to_string())?;
+
+    let data_bytes =
+        hex::decode(data.trim_start_matches("0x")).map_err(|_| "Invalid calldata hex".to_string())?;
+
+    let keystore_path = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("keystore");
+
+    let pk = Zeroizing::new(
+        eth_keystore::decrypt_key(&keystore_path, &password).map_err(|_| {
+            record_auth_result(&auth_state.0, false);
+            "Wrong password".to_string()
+        })?,
+    );
+    record_auth_result(&auth_state.0, true);
+
+    let (from_addr, _) = pk_to_address(&pk)?;
+
+    let nonce_val =
+        rpc_request(sc.rpc_url, "eth_getTransactionCount", json!([from_addr, "pending"])).await?;
+    let nonce = parse_hex_u64(nonce_val.as_str().ok_or("Bad nonce response")?)?;
+
+    let gas_price = match sc.forced_gas_price {
+        Some(gp) => gp,
+        None => {
+            let gp_val = rpc_request(sc.rpc_url, "eth_gasPrice", json!([])).await?;
+            let gp = parse_hex_u128(gp_val.as_str().ok_or("Bad gas price response")?)?;
+            if gp > MAX_GAS_PRICE_WEI {
+                return Err(format!(
+                    "Gas price from RPC ({} gwei) exceeds safety limit — aborting",
+                    gp / 1_000_000_000
+                ));
+            }
+            gp
+        }
+    };
+
+    let raw_tx = sign_legacy_tx_full(
+        &pk, sc.chain_id, nonce, gas_price, gas_limit, &to_bytes, value, &data_bytes,
+    )?;
+
+    let hash_val = rpc_request(sc.rpc_url, "eth_sendRawTransaction", json!([raw_tx])).await?;
+    Ok(hash_val.as_str().ok_or("No tx hash in response")?.to_string())
+}
+
 // ── Miner commands ────────────────────────────────────────────────────────────
+
+// ── DEX (KDF) commands ─────────────────────────────────────────────────────────
+
+/// Launch the kdf daemon: write its coins + MM2.json (passphrase = the wallet key,
+/// so kdf's address == the wallet address), then spawn it under a Job Object.
+#[tauri::command]
+async fn start_kdf(
+    app: tauri::AppHandle,
+    kdf_state: tauri::State<'_, KdfProcess>,
+    auth_state: tauri::State<'_, AuthState>,
+    password: String,
+) -> Result<(), String> {
+    check_auth_lock(&auth_state.0)?;
+
+    {
+        let mut guard = kdf_state.0.lock().map_err(|e| e.to_string())?;
+        if let Some(ref mut kc) = *guard {
+            match kc.process.try_wait() {
+                Ok(None) => return Err("DEX engine already running".to_string()),
+                _ => *guard = None,
+            }
+        }
+    }
+
+    // Wallet key -> kdf passphrase (kdf derives the SAME EVM address from a raw 0x key).
+    let keystore_path = app.path().app_data_dir().map_err(|e| e.to_string())?.join("keystore");
+    let pk = Zeroizing::new(eth_keystore::decrypt_key(&keystore_path, &password).map_err(|_| {
+        record_auth_result(&auth_state.0, false);
+        "Wrong password".to_string()
+    })?);
+    record_auth_result(&auth_state.0, true);
+    let passphrase = format!("0x{}", hex::encode(&*pk));
+    // KDF enforces a complexity policy on rpc_password: it must contain at least one
+    // uppercase, lowercase, digit and special char, and must not repeat any character
+    // 3x in a row. Random hex alone has no uppercase/special char and can produce runs
+    // like "000", so build a body with no 3-in-a-row, then append a fixed class suffix.
+    let rpc_password = {
+        let raw = format!("{:032x}{:032x}", OsRng.gen::<u128>(), OsRng.gen::<u128>());
+        let mut body = String::with_capacity(raw.len() + 4);
+        for c in raw.chars() {
+            let n = body.len();
+            // if the two chars already appended equal `c`, substitute to break the run
+            if n >= 2 && body.as_bytes()[n - 1] == c as u8 && body.as_bytes()[n - 2] == c as u8 {
+                body.push(if c == 'z' { 'y' } else { 'z' });
+            } else {
+                body.push(c);
+            }
+        }
+        body.push_str("Aa7!");
+        body
+    };
+
+    // Data dir; force kdf's home here so it reads our MM2.json (kdf looks in ~/.kdf).
+    let datadir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("kdf-dex");
+    let kdf_home = datadir.join("home");
+    let dotkdf = kdf_home.join(".kdf");
+    let dbdir = datadir.join("db");
+    std::fs::create_dir_all(&dotkdf).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dbdir).map_err(|e| e.to_string())?;
+
+    // Coin params come from the bundled resource (PEER, KMD, BTC, ...).
+    let coins_src = if cfg!(debug_assertions) {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("coins.json")
+    } else {
+        app.path().resource_dir().map_err(|e| e.to_string())?.join("coins.json")
+    };
+    let coins_path = datadir.join("coins");
+    std::fs::copy(&coins_src, &coins_path).map_err(|e| format!("copy coins.json: {e}"))?;
+
+    let mm2 = json!({
+        "gui": "peercash-wallet",
+        "netid": KDF_NETID,
+        "seednodes": KDF_SEEDNODES,
+        "rpc_password": rpc_password,
+        "passphrase": passphrase,
+        "dbdir": dbdir.to_string_lossy(),
+        "rpc_local_only": true,
+    });
+    std::fs::write(
+        dotkdf.join("MM2.json"),
+        serde_json::to_string(&mm2).map_err(|e| e.to_string())?,
+    ).map_err(|e| e.to_string())?;
+
+    // externalBin lands next to the main exe as kdf.exe; debug override via env.
+    let binary_path = if cfg!(debug_assertions) {
+        std::env::var("PEERCASH_KDF")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Users\b_str\peercash-cex\kdf.exe"))
+    } else {
+        std::env::current_exe().map_err(|e| e.to_string())?
+            .parent().ok_or_else(|| "Cannot determine install directory".to_string())?
+            .join("kdf.exe")
+    };
+
+    let log_file = std::fs::OpenOptions::new()
+        .create(true).write(true).truncate(true)
+        .open(datadir.join("kdf.log"))
+        .map_err(|e| format!("Cannot open kdf log: {e}"))?;
+
+    let mut cmd = Command::new(&binary_path);
+    cmd.current_dir(&kdf_home)
+        .env("HOME", &kdf_home)         // *nix home resolution
+        .env("USERPROFILE", &kdf_home)  // Windows home resolution
+        .env("MM_COINS_PATH", &coins_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file.try_clone().map_err(|e| e.to_string())?))
+        .stderr(Stdio::from(log_file))
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd.spawn()
+        .map_err(|e| format!("Failed to start kdf: {e}\nBinary: {}", binary_path.display()))?;
+
+    // Job Object w/ KILL_ON_JOB_CLOSE so kdf dies when the wallet process exits.
+    let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    if job != 0 {
+        let mut info: JobExtendedLimitInfo = unsafe { std::mem::zeroed() };
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of::<JobExtendedLimitInfo>() as u32,
+            );
+            AssignProcessToJobObject(job, child.as_raw_handle() as isize);
+        }
+    }
+
+    *kdf_state.0.lock().map_err(|e| e.to_string())? =
+        Some(KdfChild { process: child, _job: JobHandle(job), rpc_password });
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_kdf(kdf_state: tauri::State<'_, KdfProcess>) -> Result<(), String> {
+    let mut guard = kdf_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(ref mut kc) = *guard {
+        kc.process.kill().ok();
+        kc.process.wait().ok();
+    }
+    *guard = None; // drops KdfChild -> drops JobHandle -> OS reaps kdf.exe
+    Ok(())
+}
+
+#[tauri::command]
+async fn kdf_running(kdf_state: tauri::State<'_, KdfProcess>) -> Result<bool, String> {
+    let mut guard = kdf_state.0.lock().map_err(|e| e.to_string())?;
+    match guard.as_mut() {
+        None => Ok(false),
+        Some(kc) => match kc.process.try_wait().map_err(|e| e.to_string())? {
+            None => Ok(true),
+            Some(_) => { *guard = None; Ok(false) }
+        },
+    }
+}
+
+/// Proxy a JSON-RPC request to the local kdf daemon, injecting the rpc password.
+/// The frontend builds the full request object (legacy or mmrpc 2.0); we add userpass.
+#[tauri::command]
+async fn kdf_rpc(kdf_state: tauri::State<'_, KdfProcess>, mut request: Value) -> Result<Value, String> {
+    let rpc_password = {
+        let guard = kdf_state.0.lock().map_err(|e| e.to_string())?;
+        match guard.as_ref() {
+            Some(kc) => kc.rpc_password.clone(),
+            None => return Err("DEX engine not running".to_string()),
+        }
+    };
+    match request {
+        Value::Object(ref mut map) => { map.insert("userpass".to_string(), Value::String(rpc_password)); }
+        _ => return Err("kdf request must be a JSON object".to_string()),
+    }
+    let client = reqwest::Client::new();
+    let resp = client.post(KDF_RPC_URL).json(&request).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+    // KDF signals failure two ways: a non-2xx status, and/or an {"error": ...} field
+    // (legacy methods return HTTP 400 + {"error": "..."}; mmrpc 2.0 uses error/error_data).
+    // Without this, a failed setprice/enable looks like success to the frontend.
+    if !status.is_success() || body.get("error").is_some() {
+        let msg = body.get("error").and_then(|e| e.as_str()).map(str::to_string)
+            .or_else(|| body.get("error_data").map(|e| e.to_string()))
+            .unwrap_or_else(|| body.to_string());
+        return Err(if status.is_success() { msg } else { format!("kdf {}: {}", status.as_u16(), msg) });
+    }
+    Ok(body)
+}
 
 /// Init genesis (if needed) and spawn the peercash node as a background child process.
 #[tauri::command]
@@ -1516,6 +1907,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(MinerProcess(Mutex::new(None)))
+        .manage(KdfProcess(Mutex::new(None)))
         .manage(AuthState(Mutex::new(load_auth_state())))
         .manage(NetworkState(Mutex::new(load_selected_network())))
         .invoke_handler(tauri::generate_handler![
@@ -1528,6 +1920,11 @@ pub fn run() {
             export_private_key,
             get_account,
             send_transaction,
+            swap_sign_send,
+            start_kdf,
+            stop_kdf,
+            kdf_running,
+            kdf_rpc,
             start_miner,
             stop_miner,
             get_miner_pid,

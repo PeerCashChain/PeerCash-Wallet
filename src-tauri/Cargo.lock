@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "peercash-wallet"
-version = "0.2.6"
+version = "0.2.11"
 dependencies = [
  "eth-keystore",
  "futures-util",
