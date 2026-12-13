@@ -2,7 +2,9 @@ use k256::ecdsa::{signature::hazmat::PrehashSigner, RecoveryId, Signature, Signi
 use rand::{rngs::OsRng, Rng};
 use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -137,6 +139,7 @@ struct PersistedNetwork {
     network: String,
 }
 
+#[cfg(windows)]
 fn app_data_base() -> Option<std::path::PathBuf> {
     std::env::var("APPDATA")
         .ok()
@@ -251,11 +254,7 @@ struct PersistedAuth {
 }
 
 fn auth_state_path() -> Option<std::path::PathBuf> {
-    std::env::var("APPDATA").ok().map(|d| {
-        std::path::PathBuf::from(d)
-            .join("com.peercash.wallet")
-            .join("auth_state.json")
-    })
+    app_data_base().map(|d| d.join("auth_state.json"))
 }
 
 fn load_auth_state() -> FailedAttempts {
@@ -335,12 +334,14 @@ fn record_auth_result(state: &Mutex<FailedAttempts>, succeeded: bool) {
 struct JobHandle(isize);
 unsafe impl Send for JobHandle {}
 unsafe impl Sync for JobHandle {}
+#[cfg(windows)]
 impl Drop for JobHandle {
     fn drop(&mut self) {
         if self.0 != 0 { unsafe { CloseHandle(self.0); } }
     }
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateJobObjectW(attr: *mut std::ffi::c_void, name: *const u16) -> isize;
@@ -354,6 +355,7 @@ extern "system" {
     fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct MemoryStatusEx {
     length:                   u32,
@@ -368,6 +370,7 @@ struct MemoryStatusEx {
 }
 
 /// Available (free) physical RAM in bytes, or None if the query fails.
+#[cfg(windows)]
 fn available_phys_bytes() -> Option<u64> {
     let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
     status.length = std::mem::size_of::<MemoryStatusEx>() as u32;
@@ -403,6 +406,7 @@ const FULLMEM_MIN_FREE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// start rewinds tens of thousands of blocks. Attaching to the miner's console fixes the
 /// delivery path; targeting the miner's own group id (== pid, since CREATE_NEW_PROCESS_GROUP)
 /// keeps the event off our own process.
+#[cfg(windows)]
 fn signal_ctrl_break(pid: u32) -> bool {
     unsafe {
         // Detach from any console we may already hold (e.g. `tauri dev` launched from a
@@ -424,6 +428,7 @@ fn signal_ctrl_break(pid: u32) -> bool {
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
 
+#[cfg(windows)]
 #[repr(C)]
 struct JobBasicLimitInfo {
     _per_process_user_time: i64,
@@ -434,6 +439,7 @@ struct JobBasicLimitInfo {
     _priority: u32,  _scheduling: u32,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct JobExtendedLimitInfo {
     basic:              JobBasicLimitInfo,
@@ -1348,7 +1354,7 @@ async fn start_kdf(
     } else {
         std::env::current_exe().map_err(|e| e.to_string())?
             .parent().ok_or_else(|| "Cannot determine install directory".to_string())?
-            .join("kdf.exe")
+            .join(if cfg!(windows) { "kdf.exe" } else { "kdf" })
     };
 
     let log_file = std::fs::OpenOptions::new()
@@ -1370,7 +1376,11 @@ async fn start_kdf(
         .map_err(|e| format!("Failed to start kdf: {e}\nBinary: {}", binary_path.display()))?;
 
     // Job Object w/ KILL_ON_JOB_CLOSE so kdf dies when the wallet process exits.
+    #[cfg(target_os = "linux")]
+    let job = 0;
+    #[cfg(windows)]
     let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    #[cfg(windows)]
     if job != 0 {
         let mut info: JobExtendedLimitInfo = unsafe { std::mem::zeroed() };
         info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1504,7 +1514,7 @@ Close some other apps and try again, or leave Fast mode off to mine in light mod
             .map_err(|e| e.to_string())?
             .parent()
             .ok_or_else(|| "Cannot determine install directory".to_string())?
-            .join("peercash.exe")
+            .join(if cfg!(windows) { "peercash.exe" } else { "peercash" })
     };
 
     let genesis_path = if cfg!(debug_assertions) {
@@ -1602,7 +1612,11 @@ Close some other apps and try again, or leave Fast mode off to mine in light mod
 
     // Assign peercash.exe to a Job Object with KILL_ON_JOB_CLOSE so the OS
     // terminates it if peercash-wallet.exe exits for any reason (crash, uninstall).
+    #[cfg(target_os = "linux")]
+    let job = 0;
+    #[cfg(windows)]
     let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    #[cfg(windows)]
     if job != 0 {
         let mut info: JobExtendedLimitInfo = unsafe { std::mem::zeroed() };
         info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1902,6 +1916,8 @@ fn set_network(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    unsafe { libc::umask(0o077); }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1948,4 +1964,68 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+
+#[cfg(target_os = "linux")]
+fn app_data_base() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|p| p.join(".local/share"))
+        })?;
+    Some(base.join("com.peercash.wallet"))
+}
+
+#[cfg(target_os = "linux")]
+fn available_phys_bytes() -> Option<u64> {
+    let data = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = data.lines()
+        .find(|l| l.starts_with("MemAvailable:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>().ok()?;
+    kb.checked_mul(1024)
+}
+
+#[cfg(target_os = "linux")]
+fn signal_ctrl_break(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+trait LinuxCommandExt {
+    fn creation_flags(&mut self, flags: u32) -> &mut Self;
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxCommandExt for Command {
+    fn creation_flags(&mut self, _flags: u32) -> &mut Self {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as i32;
+
+        unsafe {
+            self.pre_exec(move || {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGTERM
+                ) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(
+                        libc::ESRCH
+                    ));
+                }
+
+                Ok(())
+            });
+        }
+        self
+    }
 }
